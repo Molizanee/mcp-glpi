@@ -1,12 +1,19 @@
 import { strict as assert } from 'node:assert';
-import { test } from 'bun:test';
+import { afterEach, test } from 'bun:test';
 import { GlpiHttp, GlpiError, normalizeApiVersion, normalizeGlpiUrl, assertSafeApiPath, DEFAULT_API_VERSION } from '../src/http.js';
 
 type FetchHandler = (url: string, init?: RequestInit) => Promise<Response>;
 
+const originalFetch = global.fetch;
+
 function installFetch(handler: FetchHandler) {
   global.fetch = handler as unknown as typeof fetch;
 }
+
+// Bun runs every test file in one process: a leaked mock breaks later files.
+afterEach(() => {
+  global.fetch = originalFetch;
+});
 
 function makeHttp(overrides: Record<string, unknown> = {}) {
   return new GlpiHttp({
