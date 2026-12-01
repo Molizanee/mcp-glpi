@@ -1,10 +1,17 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { SessionManager } from './sessions.js';
 import { parseBoundedEnvInt } from './security.js';
+import { UserClientRegistry, USER_AUTH_CLIENT_ID, parseUserBearer } from './user-auth.js';
 
 export type ServerFactory = () => Server;
+
+export interface UserAuthOptions {
+  header: string;
+  registry: UserClientRegistry;
+}
 
 interface SessionTransport {
   transport: WebStandardStreamableHTTPServerTransport;
@@ -48,6 +55,10 @@ function jsonRpcError(status: number, code: number, message: string): Response {
   return jsonResponse(status, { jsonrpc: '2.0', error: { code, message }, id: null });
 }
 
+function userUnauthorized(): Response {
+  return jsonResponse(401, { error: 'user_unauthorized' }, { 'www-authenticate': 'Bearer realm="glpi"' });
+}
+
 /**
  * Serve the MCP server over Streamable HTTP (GET/POST/DELETE) using Bun's
  * Web-standard fetch handler.
@@ -58,6 +69,8 @@ function jsonRpcError(status: number, code: number, message: string): Response {
  *     set, and refuses to bind a non-loopback interface without it unless
  *     MCP_ALLOW_UNAUTHENTICATED=true is set.
  *   - Caps concurrent sessions (MCP_MAX_SESSIONS, default 100).
+ *   - With GLPI_USER_TOKEN_HEADER set, every POST must carry the user's GLPI
+ *     bearer token in that header (401 realm="glpi" otherwise).
  *
  * Each client session gets its own Server + transport pair (keyed by the
  * Mcp-Session-Id header), so multiple clients can initialize concurrently and a
@@ -68,7 +81,8 @@ function jsonRpcError(status: number, code: number, message: string): Response {
  */
 export async function startHttpServer(
   createServer: ServerFactory,
-  sessions: SessionManager
+  sessions: SessionManager,
+  userAuth?: UserAuthOptions
 ): Promise<void> {
   const host = process.env.HOST ?? '127.0.0.1';
   const authToken = process.env.MCP_AUTH_TOKEN?.trim() || undefined;
@@ -241,12 +255,29 @@ export async function startHttpServer(
         return jsonResponse(429, { error: 'too_many_requests' }, { 'retry-after': '60' });
       }
 
+      // Per-user mode: validate the caller's GLPI token after the rate limit,
+      // so rejected requests never reach GLPI. Errors are not logged: they can
+      // carry GLPI URLs or response bodies.
+      let authInfo: AuthInfo | undefined;
+      if (userAuth && req.method === 'POST') {
+        const userToken = parseUserBearer(req.headers.get(userAuth.header));
+        if (!userToken) return userUnauthorized();
+        let verdict;
+        try {
+          verdict = await userAuth.registry.check(userToken);
+        } catch {
+          return jsonResponse(502, { error: 'glpi_unavailable' });
+        }
+        if (verdict === 'refused') return userUnauthorized();
+        authInfo = { token: userToken, clientId: USER_AUTH_CLIENT_ID, scopes: [] };
+      }
+
       const sessionId = req.headers.get('mcp-session-id') ?? undefined;
       if (sessionId) {
         const entry = sessionsById.get(sessionId);
         if (!entry) return jsonRpcError(404, -32000, 'Session not found');
         entry.lastUsedAt = Date.now();
-        return entry.transport.handleRequest(req);
+        return entry.transport.handleRequest(req, { authInfo });
       }
 
       // No session header: only a POST (initialize) may open a new session.
@@ -257,7 +288,7 @@ export async function startHttpServer(
         return jsonRpcError(503, -32000, 'Too many active sessions; retry later');
       }
       const transport = await openSession();
-      return transport.handleRequest(req);
+      return transport.handleRequest(req, { authInfo });
     },
   });
 }
