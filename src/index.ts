@@ -25,6 +25,7 @@ import {
   ErrorCode,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { z } from 'zod';
 import { GlpiClient, GlpiConfig, ListOptions, VALID_ITEMTYPES } from './glpi-client.js';
 import { GlpiError, normalizeApiVersion, normalizeGlpiUrl } from './http.js';
@@ -32,6 +33,12 @@ import { SearchCriterion, SearchType, SearchLink } from './search.js';
 import { SessionManager } from './sessions.js';
 import { startHttpServer } from './http-server.js';
 import { assertAllowedGlpiUrl } from './security.js';
+import {
+  UserClientRegistry,
+  readUserTokenHeader,
+  userRefusedToolResult,
+  CONFIGURE_DISABLED_MESSAGE,
+} from './user-auth.js';
 
 // ---------------------------------------------------------------------------
 // Validation Schemas
@@ -138,7 +145,8 @@ function envInt(name: string): number | undefined {
   return n;
 }
 
-function getConfig(): GlpiConfig {
+/** Connection settings shared by every mode: URL, API version, limits, entity/profile. */
+function baseConfigFromEnv(): GlpiConfig {
   const url = process.env.GLPI_URL;
   if (!url) throw new Error('GLPI_URL environment variable is required');
   try {
@@ -146,6 +154,22 @@ function getConfig(): GlpiConfig {
   } catch {
     throw new Error(`GLPI_URL is not a valid URL: "${url}"`);
   }
+
+  const rawApiVersion = process.env.GLPI_API_VERSION?.trim();
+
+  return {
+    url,
+    apiVersion: rawApiVersion ? normalizeApiVersion(rawApiVersion) : undefined,
+    timeoutMs: envInt('GLPI_TIMEOUT_MS'),
+    maxRetries: envInt('GLPI_MAX_RETRIES'),
+    entityId: envInt('GLPI_ENTITY_ID'),
+    profileId: envInt('GLPI_PROFILE_ID'),
+    entityRecursive: process.env.GLPI_ENTITY_RECURSIVE === 'true',
+  };
+}
+
+function getConfig(): GlpiConfig {
+  const base = baseConfigFromEnv();
 
   const authMethod = (process.env.GLPI_AUTH_METHOD ?? 'password') as 'password' | 'client_credentials' | 'bearer';
 
@@ -165,22 +189,14 @@ function getConfig(): GlpiConfig {
     );
   }
 
-  const rawApiVersion = process.env.GLPI_API_VERSION?.trim();
-
   return {
-    url,
-    apiVersion: rawApiVersion ? normalizeApiVersion(rawApiVersion) : undefined,
+    ...base,
     authMethod,
     username: process.env.GLPI_USERNAME,
     password: process.env.GLPI_PASSWORD,
     clientId: process.env.GLPI_CLIENT_ID,
     clientSecret: process.env.GLPI_CLIENT_SECRET,
     accessToken: process.env.GLPI_ACCESS_TOKEN,
-    timeoutMs: envInt('GLPI_TIMEOUT_MS'),
-    maxRetries: envInt('GLPI_MAX_RETRIES'),
-    entityId: envInt('GLPI_ENTITY_ID'),
-    profileId: envInt('GLPI_PROFILE_ID'),
-    entityRecursive: process.env.GLPI_ENTITY_RECURSIVE === 'true',
   };
 }
 
@@ -425,6 +441,26 @@ function formatTicketSummary(t: any) {
 
 let client: GlpiClient;
 let sessionManager: SessionManager;
+let userClients: UserClientRegistry | null = null;
+
+/**
+ * Resolve the GLPI client for a request. In per-user mode it is always the
+ * client bound to the caller's GLPI token; otherwise the session's client.
+ */
+function clientFor(extra: { sessionId?: string; authInfo?: AuthInfo }): GlpiClient {
+  if (!userClients) return sessionManager.get(extra.sessionId);
+  const token = extra.authInfo?.token;
+  if (!token) throw new McpError(ErrorCode.InvalidRequest, 'GLPI user credentials are required for this request.');
+  return userClients.clientFor(token);
+}
+
+/** In per-user mode, drop the cached client when GLPI rejects the user's token. */
+function forgetRefusedUser(extra: { authInfo?: AuthInfo }, error: unknown): boolean {
+  const token = extra.authInfo?.token;
+  if (!userClients || !(error instanceof GlpiError) || error.status !== 401 || !token) return false;
+  userClients.forget(token);
+  return true;
+}
 
 /**
  * Build a fresh MCP server with every handler registered.
@@ -1336,7 +1372,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['itemtype', 'field', 'searchtype', 'value'],
       },
     },
-  ].map(annotate),
+  ]
+    .filter((tool) => !(userClients && tool.name === 'glpi_configure_connection'))
+    .map(annotate),
 }));
 
 // ---------------------------------------------------------------------------
@@ -1351,12 +1389,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     name === 'glpi_configure_connection' || name === 'glpi_connection_status';
   const client = isConnectionTool
     ? (undefined as unknown as GlpiClient)
-    : sessionManager.get(extra.sessionId);
+    : clientFor(extra);
 
   try {
     switch (name) {
       // ==== CONNECTION ====
       case 'glpi_configure_connection': {
+        if (userClients) {
+          return { content: [{ type: 'text' as const, text: CONFIGURE_DISABLED_MESSAGE }], isError: true };
+        }
         const sessionId = extra.sessionId;
         if (!sessionId) {
           throw new McpError(
@@ -1389,7 +1430,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       }
 
       case 'glpi_connection_status': {
-        return text(sessionManager.status(extra.sessionId));
+        return text(userClients ? userClients.status() : sessionManager.status(extra.sessionId));
       }
 
       // ==== TICKETS — read ====
@@ -2131,6 +2172,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     }
   } catch (error) {
     if (error instanceof McpError) throw error;
+    if (forgetRefusedUser(extra, error)) return userRefusedToolResult();
     if (error instanceof z.ZodError) {
       const issues = error.issues
         .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
@@ -2170,7 +2212,7 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
 
 server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
   const { uri } = request.params;
-  const client = sessionManager.get(extra.sessionId);
+  const client = clientFor(extra);
   try {
     switch (uri) {
       case 'glpi://tickets/open': {
@@ -2212,6 +2254,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
     }
   } catch (error) {
     if (error instanceof McpError) throw error;
+    forgetRefusedUser(extra, error);
     throw new McpError(
       ErrorCode.InternalError,
       'Error reading resource. Check server-side diagnostics.'
@@ -2226,30 +2269,37 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
 
 async function main() {
   try {
-    const config = tryGetConfig();
+    const userTokenHeader = readUserTokenHeader(process.env);
     const ttlMs = sessionTtlMs();
 
-    if (config) {
-      client = new GlpiClient(config);
-      sessionManager = new SessionManager({ defaultClient: client, ttlMs });
+    if (userTokenHeader) {
+      userClients = new UserClientRegistry({ baseConfig: baseConfigFromEnv() });
+      sessionManager = new SessionManager({ ttlMs });
+      console.error(`Per-user mode: GLPI credentials come from the ${userTokenHeader} header of each request.`);
+    } else {
+      const config = tryGetConfig();
+      if (config) {
+        client = new GlpiClient(config);
+        sessionManager = new SessionManager({ defaultClient: client, ttlMs });
 
-      // Try to open the session eagerly, but don't die if GLPI is momentarily
-      // unreachable: the HTTP layer re-authenticates lazily on first request.
-      try {
-        await client.initSession();
-        console.error('GLPI session initialized');
-      } catch (error) {
+        // Try to open the session eagerly, but don't die if GLPI is momentarily
+        // unreachable: the HTTP layer re-authenticates lazily on first request.
+        try {
+          await client.initSession();
+          console.error('GLPI session initialized');
+        } catch (error) {
+          console.error(
+            `Warning: could not reach GLPI at startup (${error instanceof Error ? error.message : error}). ` +
+            'The session will be established on the first request.'
+          );
+        }
+      } else {
+        sessionManager = new SessionManager({ ttlMs });
         console.error(
-          `Warning: could not reach GLPI at startup (${error instanceof Error ? error.message : error}). ` +
-          'The session will be established on the first request.'
+          'No GLPI_URL configured — multi-tenant mode. ' +
+            'Clients configure per session via glpi_configure_connection.'
         );
       }
-    } else {
-      sessionManager = new SessionManager({ ttlMs });
-      console.error(
-        'No GLPI_URL configured — multi-tenant mode. ' +
-          'Clients configure per session via glpi_configure_connection.'
-      );
     }
 
     const evictionTimer = setInterval(
@@ -2271,7 +2321,11 @@ async function main() {
     process.on('SIGTERM', shutdown);
 
     if (process.env.MCP_TRANSPORT === 'http') {
-      await startHttpServer(createServer, sessionManager);
+      await startHttpServer(
+        createServer,
+        sessionManager,
+        userClients && userTokenHeader ? { header: userTokenHeader, registry: userClients } : undefined
+      );
       return;
     }
 
