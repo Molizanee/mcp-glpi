@@ -159,7 +159,7 @@ const INITIALIZE = {
   params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '0' } },
 };
 
-async function openSession(userHeader: string): Promise<string> {
+async function openSession(userHeader?: string): Promise<string> {
   const res = await post(INITIALIZE, { userHeader });
   await rpcResult(res);
   const sessionId = res.headers.get('mcp-session-id');
@@ -185,9 +185,36 @@ async function assertUserUnauthorized(res: Response): Promise<void> {
   assert.deepEqual(await res.json(), { error: 'user_unauthorized' });
 }
 
-test('POST without the user header is refused before reaching GLPI', async () => {
+test('discovery without the user header lists the tools without reaching GLPI', async () => {
   const before = glpiCalls.length;
-  await assertUserUnauthorized(await post(INITIALIZE));
+  const sessionId = await openSession();
+  const { message } = await rpcResult(
+    await post({ jsonrpc: '2.0', id: nextId++, method: 'tools/list' }, { sessionId })
+  );
+  const names = message.result.tools.map((t) => t.name);
+  assert.ok(names.includes('glpi_get_user'));
+  assert.ok(!names.includes('glpi_configure_connection'));
+  assert.equal(glpiCalls.length, before);
+});
+
+test('anything but discovery without the user header is refused before reaching GLPI', async () => {
+  const before = glpiCalls.length;
+  const sessionId = await openSession();
+  const call = { jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: 'glpi_get_user', arguments: { id: 7 } } };
+  const list = { jsonrpc: '2.0', id: nextId++, method: 'tools/list' };
+  await assertUserUnauthorized(await post(call, { sessionId }));
+  await assertUserUnauthorized(await post([list, call], { sessionId }));
+  await assertUserUnauthorized(await post([], { sessionId }));
+  const notJson = await fetch(mcpUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: 'Bearer srv-secret',
+    },
+    body: '{"method":"tools/list"',
+  });
+  await assertUserUnauthorized(notJson);
   assert.equal(glpiCalls.length, before);
 });
 

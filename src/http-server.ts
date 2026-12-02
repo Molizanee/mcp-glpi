@@ -59,6 +59,27 @@ function userUnauthorized(): Response {
   return jsonResponse(401, { error: 'user_unauthorized' }, { 'www-authenticate': 'Bearer realm="glpi"' });
 }
 
+/** JSON-RPC methods answered without GLPI: they never use the user's token. */
+const DISCOVERY_METHODS = new Set(['initialize', 'notifications/initialized', 'ping', 'tools/list']);
+
+function isDiscoveryMessage(message: unknown): boolean {
+  if (typeof message !== 'object' || message === null || !('method' in message)) return false;
+  const { method } = message;
+  return typeof method === 'string' && DISCOVERY_METHODS.has(method);
+}
+
+/** True when the POST body is one JSON-RPC message, or a batch, made only of discovery methods. */
+async function isDiscoveryOnly(req: Request): Promise<boolean> {
+  let body: unknown;
+  try {
+    body = await req.clone().json();
+  } catch {
+    return false;
+  }
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.length > 0 && messages.every(isDiscoveryMessage);
+}
+
 /**
  * Serve the MCP server over Streamable HTTP (GET/POST/DELETE) using Bun's
  * Web-standard fetch handler.
@@ -70,7 +91,10 @@ function userUnauthorized(): Response {
  *     MCP_ALLOW_UNAUTHENTICATED=true is set.
  *   - Caps concurrent sessions (MCP_MAX_SESSIONS, default 100).
  *   - With GLPI_USER_TOKEN_HEADER set, every POST must carry the user's GLPI
- *     bearer token in that header (401 realm="glpi" otherwise).
+ *     bearer token in that header (401 realm="glpi" otherwise), except a POST
+ *     without that header made only of discovery methods (initialize,
+ *     notifications/initialized, ping, tools/list), which never reach GLPI.
+ *     A header that is sent is always validated.
  *
  * Each client session gets its own Server + transport pair (keyed by the
  * Mcp-Session-Id header), so multiple clients can initialize concurrently and a
@@ -257,10 +281,12 @@ export async function startHttpServer(
 
       // Per-user mode: validate the caller's GLPI token after the rate limit,
       // so rejected requests never reach GLPI. Errors are not logged: they can
-      // carry GLPI URLs or response bodies.
+      // carry GLPI URLs or response bodies. Discovery without the header is let
+      // through, so a client holding only MCP_AUTH_TOKEN can list the tools.
       let authInfo: AuthInfo | undefined;
-      if (userAuth && req.method === 'POST') {
-        const userToken = parseUserBearer(req.headers.get(userAuth.header));
+      const userHeader = userAuth ? req.headers.get(userAuth.header) : null;
+      if (userAuth && req.method === 'POST' && (userHeader !== null || !(await isDiscoveryOnly(req)))) {
+        const userToken = parseUserBearer(userHeader);
         if (!userToken) return userUnauthorized();
         let verdict;
         try {
